@@ -460,10 +460,60 @@ def bwrap_version():
 SECCOMP_FD = 9   # bwrap --seccomp reads the filter from it; one digit for POSIX sh
 
 
+# docker run options with no meaning here: resources and placement (a bwrap
+# build stays in aliBuild's cgroup, under its limits) and the like. With a value:
+DOCKER_IGNORED = {"--platform", "--cgroup-parent", "-m", "--memory", "--memory-swap", "--memory-reservation",
+                  "--memory-swappiness", "--kernel-memory", "--cpus", "-c", "--cpu-shares", "--cpu-period",
+                  "--cpu-quota", "--cpuset-cpus", "--cpuset-mems", "--pids-limit", "--blkio-weight",
+                  "--oom-score-adj", "--shm-size", "--ulimit", "--security-opt", "--name", "--hostname",
+                  "--log-driver", "--log-opt", "--label", "-l", "--stop-signal", "--stop-timeout"}
+DOCKER_IGNORED_FLAGS = {"--rm", "--init", "-t", "--tty", "-i", "--interactive", "--oom-kill-disable"}
+
+
+class PassEnv(str):
+  """A variable bwrap passes through from the environment of the shell running
+  it, named in the command line, never valued (see shell_command)."""
+
+
+@functools.lru_cache(maxsize=None)
+def translate_docker_args(extra_args):
+  """Translate the docker run options of --docker-extra-args (a tuple) into
+  (variables to set, variables to pass through). -e NAME=VALUE sets NAME;
+  -e NAME passes NAME through from aliBuild's environment, if set, as docker
+  does, without its value ever being in a command line aliBuild logs. Resource
+  and placement options are ignored; anything else stops aliBuild."""
+  env, passthrough, ignored = [], [], []
+  args = list(extra_args)
+  while args:
+    opt = args.pop(0)
+    name, eq, value = opt.partition("=") if opt.startswith("--") else (opt, "", "")
+    takes_value = name in ("-e", "--env", "--network", "--net") or name in DOCKER_IGNORED
+    if takes_value and not eq:
+      dieOnError(not args, "--docker-extra-args option %s needs a value" % opt)
+      value = args.pop(0)
+    if name in ("-e", "--env"):
+      var, has_value, val = value.partition("=")
+      dieOnError(not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", var),
+                 "--docker-extra-args: invalid variable name in %s %s" % (name, var))
+      if has_value:
+        env.append((var, val))
+      else:
+        passthrough.append(PassEnv(var))
+    elif name in ("--network", "--net") and value == "host" or name in DOCKER_IGNORED | DOCKER_IGNORED_FLAGS:
+      ignored.append(opt if eq or not takes_value else "%s %s" % (opt, value))
+    else:
+      dieOnError(True, "--docker-extra-args option %s has no bwrap equivalent%s" % (
+        opt, "; use --container-network none" if name in ("--network", "--net") else ""))
+  if ignored:
+    debug("bwrap ignores these docker options: %s", " ".join(ignored))
+  return env, passthrough
+
+
 def bwrap_command(image, binds=(), env=(), network=True, extra_args=(), host_proc=False, tmp=None,
                   seccomp=None):
   """Return the bwrap argument list running in IMAGE with the BINDS (source,
-  destination, read_only) and environment ENV on top of the image's. /tmp is
+  destination, read_only) and environment ENV on top of the image's, then that
+  of EXTRA_ARGS, docker run options (see translate_docker_args). /tmp is
   the host directory TMP, or a tmpfs. SECCOMP is the filter file, which the
   command must get on SECCOMP_FD (see shell_command). The rootfs is read-only
   to the command: it is bound writable only so bwrap can create the mount
@@ -491,15 +541,19 @@ def bwrap_command(image, binds=(), env=(), network=True, extra_args=(), host_pro
   for source, dest, read_only in binds:
     cmd += ["--ro-bind" if read_only else "--bind", source, dest]
   cmd += ["--remount-ro", "/", "--clearenv", "--setenv", "PATH", DEFAULT_PATH, "--setenv", "HOME", "/tmp"]
-  for var, value in [e.partition("=")[::2] for e in config.get("Env") or []] + list(env):
+  extra_env, passthrough = translate_docker_args(tuple(extra_args))
+  for var, value in [e.partition("=")[::2] for e in config.get("Env") or []] + list(env) + extra_env:
     cmd += ["--setenv", var, value]
-  cmd += ["--chdir", config.get("WorkingDir") or "/"]
-  return cmd + list(extra_args)
+  return cmd + passthrough + ["--chdir", config.get("WorkingDir") or "/"]
 
 
 def shell_command(cmd, seccomp=None):
-  """CMD as a shell command line, with the seccomp filter file on SECCOMP_FD."""
-  return " ".join(map(quote, cmd)) + (" %d<%s" % (SECCOMP_FD, quote(seccomp)) if seccomp else "")
+  """CMD as a shell command line, with the seccomp filter file on SECCOMP_FD.
+  The shell expands a PassEnv to --setenv NAME VALUE if NAME is set, so the
+  value is in no string aliBuild has; it is in bwrap's argv while it runs."""
+  def word(arg):
+    return '${%s+--setenv %s "$%s"}' % (arg, arg, arg) if isinstance(arg, PassEnv) else quote(arg)
+  return " ".join(map(word, cmd)) + (" %d<%s" % (SECCOMP_FD, quote(seccomp)) if seccomp else "")
 
 
 def seccomp_file(args):
@@ -667,8 +721,7 @@ def runtime(args):
   """Return the (ContainerRunner, container_run_string) pair for bwrap."""
   image = get_image(args)
   extra = list(args.docker_extra_args)
-  if "--platform" in extra[:-1]:   # added for docker by args.py; it selects the image here
-    del extra[extra.index("--platform"):extra.index("--platform") + 2]
+  translate_docker_args(tuple(extra))   # stop now on an option bwrap cannot honour
   seccomp = seccomp_file(args)
 
   def runner(docker_image, docker_run_args=(), extra_env={}, extra_volumes=[]):

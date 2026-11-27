@@ -3,6 +3,7 @@ import json
 import os
 import shlex
 import struct
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -296,7 +297,7 @@ class CommandTestCase(unittest.TestCase):
     self.assertIn("grep 'Read-only file system' BUILD/zlib-latest/log", hint)
 
   def test_runtime_takes_platform_from_docker_extra_args(self):
-    args = mock.MagicMock(workDir="/w", dockerImage="img", docker_extra_args=["--platform", "linux/arm64", "--x"],
+    args = mock.MagicMock(workDir="/w", dockerImage="img", docker_extra_args=["--platform", "linux/arm64", "-e", "FOO"],
                           containerNetwork="none")
     bwrap._images.clear()
     with mock.patch("alibuild_helpers.bwrap.seccomp_file", new=lambda args: "/w/f.bpf"):
@@ -304,8 +305,50 @@ class CommandTestCase(unittest.TestCase):
     self.assertEqual(runner("img", [])._seccomp, "/w/f.bpf")
     self.assertEqual(bwrap.get_image(args).platform, "linux/arm64")
     self.assertEqual(bwrap.get_image(args).cache_dir, "/w/CONTAINERS")
-    self.assertEqual(runner("img", [])._run_args, ["--x"])
+    self.assertEqual(runner("img", [])._run_args, ["--platform", "linux/arm64", "-e", "FOO"])
     bwrap._images.clear()
+
+  # What ali-bot's ci/build-loop.sh passes, secrets by name only.
+  CI_ARGS = ["--cgroup-parent=/nomad/x", "--memory=1000m", "--memory-swap", "1000m", "--network=host",
+             "--security-opt", "seccomp=unconfined", "--ulimit", "nofile=1024", "--cpus=8", "--rm",
+             "-e", "JALIEN_TOKEN_KEY", "--env", "JALIEN_TOKEN_CERT", "-e", "BAR=baz", "--env=X=1"]
+
+  def test_translate_docker_args(self):
+    bwrap.translate_docker_args.cache_clear()
+    with mock.patch("alibuild_helpers.bwrap.debug") as debug:
+      env, passthrough = bwrap.translate_docker_args(tuple(self.CI_ARGS))
+    self.assertEqual(env, [("BAR", "baz"), ("X", "1")])
+    self.assertEqual(passthrough, ["JALIEN_TOKEN_KEY", "JALIEN_TOKEN_CERT"])
+    ignored = debug.call_args[0][1]
+    for opt in ("--cgroup-parent=/nomad/x", "--memory=1000m", "--memory-swap 1000m", "--network=host",
+                "--security-opt seccomp=unconfined", "--ulimit nofile=1024", "--cpus=8", "--rm"):
+      self.assertIn(opt, ignored)
+    for bad in (["--privileged"], ["--network=none"], ["--cap-add", "SYS_ADMIN"], ["-v", "/a:/b"],
+                ["-e"], ["-e", "1BAD"]):
+      with self.assertRaises(SystemExit, msg=bad), mock.patch("alibuild_helpers.log.error"):
+        bwrap.translate_docker_args(tuple(bad))
+
+  def test_secrets_are_passed_by_name(self):
+    secret = "-----BEGIN PRIVATE KEY-----sekrit"
+    args = mock.MagicMock(sandbox=False, containerNetwork="host", containerAllowHostProc=False)
+    with mock.patch.dict(os.environ, {"JALIEN_TOKEN_KEY": secret}), \
+         mock.patch("alibuild_helpers.bwrap.debug"):
+      run = bwrap_run_string(FakeImage(), args, "img", self.work, "/alidist-host", self.work + "/SPECS/x",
+                             self.CI_ARGS, self.spec, {"zlib": self.spec}, [], [("PKGNAME", "zlib")])
+      with bwrap.BwrapRunner(FakeImage(), "img", self.CI_ARGS, {}, []) as getstatusoutput_bwrap, \
+           mock.patch("alibuild_helpers.bwrap.getstatusoutput", return_value=(0, "")) as gso:
+        getstatusoutput_bwrap("type c++")
+      checks = gso.call_args[0][0]
+    for line in (run, checks):
+      self.assertNotIn("sekrit", line)
+      self.assertIn('${JALIEN_TOKEN_KEY+--setenv JALIEN_TOKEN_KEY "$JALIEN_TOKEN_KEY"}', line)
+      self.assertIn("--setenv BAR baz", line)
+      self.assertNotIn("--memory", line)
+    # The shell expands it to the value, as one word, and to nothing for an unset variable.
+    line = bwrap.shell_command(["printf", "[%s]", bwrap.PassEnv("JALIEN_TOKEN_KEY"), bwrap.PassEnv("UNSET_X")])
+    out = subprocess.run(["sh", "-c", line], env={"JALIEN_TOKEN_KEY": secret + " two words"},
+                         capture_output=True, text=True).stdout
+    self.assertEqual(out, "[--setenv][JALIEN_TOKEN_KEY][%s two words]" % secret)
 
 
 class ProcTestCase(unittest.TestCase):
