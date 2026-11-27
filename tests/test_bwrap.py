@@ -1,7 +1,6 @@
 import io
 import json
 import os
-import shlex
 import struct
 import subprocess
 import tarfile
@@ -186,6 +185,28 @@ class ImageCacheTestCase(unittest.TestCase):
       Image("alisw/never-pulled", self.cache, "linux/arm64").resolve()
 
 
+FAKE_BWRAP = """#!/bin/sh
+# Prints its argv, then what it was given on the --args fd, NUL-separated.
+while [ "$1" != --args ]; do shift; done
+fd=$2; shift 2
+printf '%s\\0' "$@"; printf '\\n'
+eval "cat <&$fd"
+"""
+
+
+def run_with_fake_bwrap(line, env):
+  """Run the shell command LINE with a bwrap that reports, instead of running
+  anything: return (bwrap's own argv after --args FD, the options on the fd)."""
+  with tempfile.TemporaryDirectory() as bindir:
+    with open(os.path.join(bindir, "bwrap"), "w") as f:
+      f.write(FAKE_BWRAP)
+    os.chmod(os.path.join(bindir, "bwrap"), 0o755)
+    out = subprocess.run(line, shell=True, check=True, capture_output=True,
+                         env=dict(env, PATH=bindir + ":/usr/bin:/bin")).stdout
+  argv, _, options = out.partition(b"\n")
+  return [a.decode() for a in argv.split(b"\0")[:-1]], [a.decode() for a in options.split(b"\0")[:-1]]
+
+
 class FakeImage:
   rootfs = "/cache/rootfs"
   config = {"Env": ["PATH=/opt/bin:/usr/bin", "FOO=image"], "WorkingDir": "/work"}
@@ -213,7 +234,9 @@ class CommandTestCase(unittest.TestCase):
   def test_seccomp_and_disable_userns(self):
     cmd = bwrap_command(FakeImage(), seccomp="/w/CONTAINERS/f.bpf")
     self.assertEqual(cmd[cmd.index("--seccomp") + 1], "9")
-    self.assertTrue(bwrap.shell_command(cmd + ["true"], "/w/CONTAINERS/f.bpf").endswith(" true 9</w/CONTAINERS/f.bpf"))
+    line = bwrap.shell_command(cmd, ["true"], "/w/CONTAINERS/f.bpf")
+    self.assertTrue(line.endswith(" 9</w/CONTAINERS/f.bpf'"), line)
+    self.assertIn("--args 8 true 8<", line)
     with mock.patch("alibuild_helpers.bwrap.bwrap_version", new=lambda: (0, 9, 0)):
       self.assertIn("--disable-userns", bwrap_command(FakeImage()))
 
@@ -234,8 +257,9 @@ class CommandTestCase(unittest.TestCase):
     run = bwrap_run_string(FakeImage(), args, "img", self.work, "/alidist-host", self.work + "/SPECS/x",
                            [], self.spec, {"zlib": self.spec}, ["/data:/data:ro"],
                            [("PKGNAME", "zlib"), ("WEIRD", "a b'c")])
-    args = shlex.split(run)
-    self.assertEqual(args[-3:], ["bash", "-ex", "/build.sh"])
+    argv, options = run_with_fake_bwrap(run, {})
+    self.assertEqual(argv, ["bash", "-ex", "/build.sh"])
+    args = ["bwrap"] + options + argv
     return " ".join(args), args
 
   def test_run_string(self):
@@ -344,11 +368,15 @@ class CommandTestCase(unittest.TestCase):
       self.assertIn('${JALIEN_TOKEN_KEY+--setenv JALIEN_TOKEN_KEY "$JALIEN_TOKEN_KEY"}', line)
       self.assertIn("--setenv BAR baz", line)
       self.assertNotIn("--memory", line)
-    # The shell expands it to the value, as one word, and to nothing for an unset variable.
-    line = bwrap.shell_command(["printf", "[%s]", bwrap.PassEnv("JALIEN_TOKEN_KEY"), bwrap.PassEnv("UNSET_X")])
-    out = subprocess.run(["sh", "-c", line], env={"JALIEN_TOKEN_KEY": secret + " two words"},
-                         capture_output=True, text=True).stdout
-    self.assertEqual(out, "[--setenv][JALIEN_TOKEN_KEY][%s two words]" % secret)
+    # At run time, bwrap gets the value on its --args fd, as one argument, and
+    # nothing for an unset variable; its argv holds only the command.
+    for line, command in ((run, ["bash", "-ex", "/build.sh"]), (checks, ["bash", "-c", "type c++"])):
+      argv, options = run_with_fake_bwrap(line, {"JALIEN_TOKEN_KEY": secret + " two words"})
+      self.assertEqual(argv, command)
+      i = options.index("JALIEN_TOKEN_KEY")
+      self.assertEqual(options[i - 1:i + 3], ["--setenv", "JALIEN_TOKEN_KEY", secret + " two words", "--chdir"])
+      self.assertNotIn("JALIEN_TOKEN_CERT", options)
+      self.assertEqual(options[0], "--unshare-user")
 
 
 class ProcTestCase(unittest.TestCase):

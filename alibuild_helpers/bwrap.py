@@ -23,7 +23,7 @@ import tempfile
 from shlex import quote
 
 from alibuild_helpers.log import debug, info, warning, dieOnError
-from alibuild_helpers.cmd import getstatusoutput
+from alibuild_helpers.cmd import getstatusoutput, BASH
 from alibuild_helpers.sandbox import package_write_paths
 from alibuild_helpers import seccomp as seccomp_filter
 
@@ -547,13 +547,27 @@ def bwrap_command(image, binds=(), env=(), network=True, extra_args=(), host_pro
   return cmd + passthrough + ["--chdir", config.get("WorkingDir") or "/"]
 
 
-def shell_command(cmd, seccomp=None):
-  """CMD as a shell command line, with the seccomp filter file on SECCOMP_FD.
-  The shell expands a PassEnv to --setenv NAME VALUE if NAME is set, so the
-  value is in no string aliBuild has; it is in bwrap's argv while it runs."""
+ARGS_FD = 8   # bwrap --args reads its options from it
+
+
+def shell_command(cmd, command, seccomp=None):
+  """A shell command line running bwrap with the options CMD (from
+  bwrap_command) and then COMMAND, the seccomp filter file on SECCOMP_FD.
+
+  The options reach bwrap through --args ARGS_FD, from a pipe bash fills when
+  the command runs, with its printf builtin: a PassEnv becomes --setenv NAME
+  and the value of NAME in the environment aliBuild runs it with, if set.
+  Values are in no string aliBuild has, no file and no process's argv: the
+  printf runs in a fork of bash, which execs nothing, and bwrap's own argv is
+  just --args and COMMAND. bash execs bwrap, so bwrap remains the child of
+  aliBuild, as --die-with-parent needs."""
   def word(arg):
     return '${%s+--setenv %s "$%s"}' % (arg, arg, arg) if isinstance(arg, PassEnv) else quote(arg)
-  return " ".join(map(word, cmd)) + (" %d<%s" % (SECCOMP_FD, quote(seccomp)) if seccomp else "")
+  script = "exec %s --args %d %s %d< <(builtin printf '%%s\\0' %s)" % (
+    quote(cmd[0]), ARGS_FD, " ".join(map(quote, command)), ARGS_FD, " ".join(map(word, cmd[1:])))
+  if seccomp:
+    script += " %d<%s" % (SECCOMP_FD, quote(seccomp))
+  return "exec %s -c %s" % (BASH, quote(script))
 
 
 def seccomp_file(args):
@@ -586,7 +600,7 @@ class BwrapRunner:
 
     def getstatusoutput_bwrap(command, cwd=None):
       debug("bwrap exec: %s", command)
-      return getstatusoutput(shell_command(cmd + ["bash", "-c", command], self._seccomp), cwd=cwd)
+      return getstatusoutput(shell_command(cmd, ["bash", "-c", command], self._seccomp), cwd=cwd)
     return getstatusoutput_bwrap
 
   def __exit__(self, exc_type, exc_value, traceback):
@@ -681,7 +695,7 @@ def bwrap_run_string(image, args, dockerImage, workDir, configDir, scriptDir, do
   cmd = bwrap_command(image, binds, env, network=getattr(args, "containerNetwork", "host") != "none",
                       extra_args=docker_extra_args, host_proc=allow_host_proc(args), tmp=tmp,
                       seccomp=seccomp)
-  return shell_command(cmd + ["bash", "-ex", "/build.sh"], seccomp)
+  return shell_command(cmd, ["bash", "-ex", "/build.sh"], seccomp)
 
 
 def bwrap_failure_hint(spec, args, log_path):
